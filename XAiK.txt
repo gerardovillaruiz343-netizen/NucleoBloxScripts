@@ -34,6 +34,11 @@ end
 
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
+local RunService = game:GetService("RunService")
+local PathfindingService = game:GetService("PathfindingService")
+local TextChatService = game:GetService("TextChatService")
+local LogService = game:GetService("LogService")
+local CollectionService = game:GetService("CollectionService")
 local LocalPlayer = Players.LocalPlayer
 
 local providers = {
@@ -174,9 +179,9 @@ local function resolvePath(path)
 end
 
 local perfPresets = {
-    Bajo = { nodes = 12000, decompile = 25, budget = 0.004, maxTools = 4, cacheChars = 600000 },
-    Medio = { nodes = 35000, decompile = 70, budget = 0.007, maxTools = 6, cacheChars = 1500000 },
-    Alto = { nodes = 90000, decompile = 160, budget = 0.012, maxTools = 8, cacheChars = 3000000 },
+    Bajo = { nodes = 12000, decompile = 30, budget = 0.003, maxTools = 4, cacheChars = 600000, dumpDelay = 0.03, writeChunk = 32768 },
+    Medio = { nodes = 35000, decompile = 80, budget = 0.006, maxTools = 6, cacheChars = 1500000, dumpDelay = 0.015, writeChunk = 65536 },
+    Alto = { nodes = 90000, decompile = 200, budget = 0.010, maxTools = 8, cacheChars = 3000000, dumpDelay = 0.005, writeChunk = 131072 },
 }
 
 local function perf()
@@ -184,11 +189,48 @@ local function perf()
 end
 
 local lastYield = os.clock()
-local function breathe()
-    if os.clock() - lastYield > perf().budget then
-        task.wait()
+local function breathe(forceFrame)
+    if forceFrame or (os.clock() - lastYield > perf().budget) then
+        RunService.Heartbeat:Wait()
         lastYield = os.clock()
     end
+end
+
+local function ensureFolder(path)
+    if not makefolder then return false end
+    local cur = ""
+    for seg in path:gmatch("[^/]+") do
+        cur = cur == "" and seg or (cur .. "/" .. seg)
+        if not (isfolder and isfolder(cur)) then
+            local ok = pcall(makefolder, cur)
+            if not ok then return false end
+        end
+    end
+    return true
+end
+
+local function writeLargeFile(path, content)
+    if not writefile then return false, "writefile no disponible" end
+    local folder = path:match("^(.*)/[^/]+$")
+    if folder then ensureFolder(folder) end
+    local chunkSize = perf().writeChunk
+    if #content <= chunkSize or not appendfile then
+        local ok, err = pcall(writefile, path, content)
+        breathe(true)
+        return ok, err
+    end
+    local ok, err = pcall(writefile, path, content:sub(1, chunkSize))
+    if not ok then return false, err end
+    breathe(true)
+    local pos = chunkSize + 1
+    while pos <= #content do
+        local stop = math.min(pos + chunkSize - 1, #content)
+        local okA, errA = pcall(appendfile, path, content:sub(pos, stop))
+        if not okA then return false, errA end
+        pos = stop + 1
+        breathe(true)
+    end
+    return true
 end
 
 local skipServices = {
@@ -209,6 +251,7 @@ local function walk(root, visit, maxNodes)
     local count = 0
     while #stack > 0 do
         local inst = table.remove(stack)
+        breathe()
         local ok, children = pcall(function() return inst:GetChildren() end)
         if ok then
             for _, c in ipairs(children) do
@@ -226,16 +269,59 @@ local function walk(root, visit, maxNodes)
     return count, false
 end
 
+local function countLines(str)
+    if str == "" then return 0 end
+    local n = 1
+    local pos = 1
+    while true do
+        local found = str:find("\n", pos, true)
+        if not found then break end
+        n = n + 1
+        pos = found + 1
+        if n % 2000 == 0 then breathe() end
+    end
+    return n
+end
+
+local function sliceLines(str, startLine, endLine)
+    startLine = math.max(1, tonumber(startLine) or 1)
+    endLine = math.max(startLine, tonumber(endLine) or (startLine + 199))
+    if endLine - startLine > 350 then endLine = startLine + 350 end
+    local out = {}
+    local lineNum = 1
+    local pos = 1
+    local len = #str
+    while pos <= len do
+        local nl = str:find("\n", pos, true)
+        local lineEnd = nl and (nl - 1) or len
+        if lineNum >= startLine and lineNum <= endLine then
+            table.insert(out, lineNum .. ": " .. str:sub(pos, lineEnd))
+        elseif lineNum > endLine then
+            break
+        end
+        lineNum = lineNum + 1
+        if not nl then break end
+        pos = nl + 1
+        if lineNum % 1500 == 0 then breathe() end
+    end
+    return table.concat(out, "\n"), lineNum - 1
+end
+
 local function inspect(path)
     local inst = resolvePath(path)
     if not inst then return "No existe: " .. path end
     local lines = { inst:GetFullName() .. " [" .. inst.ClassName .. "]" }
     local props = getProps(inst)
     if #props > 0 then table.insert(lines, "Propiedades: " .. table.concat(props, ", ")) end
+    pcall(function()
+        local tags = CollectionService:GetTags(inst)
+        if #tags > 0 then table.insert(lines, "Tags: " .. table.concat(tags, ", ")) end
+    end)
     if inst:IsA("LuaSourceContainer") then
         local src
         pcall(function() src = decompile and decompile(inst) end)
-        table.insert(lines, src and ("Código:\n" .. src:sub(1, 3000)) or "Código: (decompile no disponible)")
+        breathe(true)
+        table.insert(lines, src and ("Código (" .. countLines(src) .. " líneas):\n" .. src:sub(1, 3000)) or "Código: (decompile no disponible)")
     end
     local kids = inst:GetChildren()
     if #kids > 0 then
@@ -316,7 +402,6 @@ local function listRemotes()
     return #out > 0 and table.concat(out, "\n") or "No se encontraron remotes."
 end
 
-local LogService = game:GetService("LogService")
 local consoleBuffer = {}
 
 local function logTypeName(t)
@@ -332,7 +417,13 @@ end)
 pcall(function()
     LogService.MessageOut:Connect(function(msg, mtype)
         table.insert(consoleBuffer, "[" .. logTypeName(mtype) .. "] " .. tostring(msg))
-        if #consoleBuffer > 600 then table.remove(consoleBuffer, 1) end
+        if #consoleBuffer > 700 then
+            local trimmed = {}
+            for i = #consoleBuffer - 499, #consoleBuffer do
+                table.insert(trimmed, consoleBuffer[i])
+            end
+            consoleBuffer = trimmed
+        end
     end)
 end)
 
@@ -424,10 +515,12 @@ local function allScripts()
     end
     if getscripts then addList(getscripts) end
     if getloadedmodules then addList(getloadedmodules) end
-    walk(game, function(d)
-        add(d)
-        return #list >= 3000
-    end)
+    if #list < 2500 then
+        walk(game, function(d)
+            add(d)
+            return #list >= 3000
+        end)
+    end
     if getnilinstances then addList(getnilinstances) end
     scriptListCache, scriptListTime = list, os.clock()
     return list
@@ -442,6 +535,7 @@ local function listScripts(filter)
             table.insert(out, full .. " [" .. s.ClassName .. "]")
             if #out >= 200 then table.insert(out, "...") break end
         end
+        breathe()
     end
     local note = decompile and "" or "\n(Este executor no tiene decompile: solo se ven nombres, no el código.)"
     if #out == 0 then return "No se encontraron scripts" .. (f and (" con: " .. filter) or "") .. "." .. note end
@@ -453,6 +547,7 @@ local sourceOrder = {}
 local sourceChars = 0
 
 local function cacheSource(s, src)
+    if #src > perf().cacheChars * 0.5 then return end
     sourceCache[s] = src
     table.insert(sourceOrder, s)
     sourceChars = sourceChars + #src
@@ -468,10 +563,10 @@ local function getSource(s, noCache)
     if sourceCache[s] then return sourceCache[s] end
     local src
     if decompile then
+        breathe(true)
         local ok, r = pcall(decompile, s)
+        breathe(true)
         if ok and type(r) == "string" and r:find("%S") then src = r end
-        task.wait()
-        lastYield = os.clock()
     end
     if not src then
         pcall(function()
@@ -483,9 +578,28 @@ local function getSource(s, noCache)
     return src
 end
 
+local function searchLinesInSource(src, query, prefix, out, maxResults)
+    local q = query:lower()
+    local pos = 1
+    local ln = 1
+    local len = #src
+    while pos <= len do
+        local nl = src:find("\n", pos, true)
+        local lineEnd = nl and (nl - 1) or len
+        local line = src:sub(pos, lineEnd)
+        if line:lower():find(q, 1, true) then
+            table.insert(out, prefix .. "línea " .. ln .. ": " .. line:gsub("^%s+", ""):sub(1, 160))
+            if #out >= maxResults then break end
+        end
+        ln = ln + 1
+        if not nl then break end
+        pos = nl + 1
+        if ln % 250 == 0 then breathe() end
+    end
+end
+
 local function searchCode(query)
     if not decompile then return "Este executor no tiene decompile; no se puede leer el código de los scripts. Usa [[scripts]] para ver nombres." end
-    local q = query:lower()
     local out = {}
     local scanned, failed = 0, 0
     local limit = perf().decompile
@@ -495,36 +609,38 @@ local function searchCode(query)
         local src = getSource(s, true)
         if src then
             scanned = scanned + 1
-            local ln = 0
-            for line in (src .. "\n"):gmatch("(.-)\n") do
-                ln = ln + 1
-                if line:lower():find(q, 1, true) then
-                    table.insert(out, s:GetFullName() .. " [" .. s.ClassName .. "] línea " .. ln .. ": " .. line:gsub("^%s+", ""):sub(1, 160))
-                    if #out >= 40 then break end
-                end
-                if ln % 400 == 0 then breathe() end
-            end
+            searchLinesInSource(src, query, s:GetFullName() .. " [" .. s.ClassName .. "] ", out, 40)
         else
             failed = failed + 1
         end
+        breathe(true)
     end
     local summary = "\n(Scripts revisados: " .. scanned .. " de " .. #scripts .. ", sin poder leer: " .. failed .. ")"
     if scanned + failed >= limit and #scripts > limit then
-        summary = summary .. "\n(Límite de rendimiento alcanzado. Para revisar menos scripts pero más precisos usa [[scripts: filtro]] y luego [[codigo: ruta]].)"
+        summary = summary .. "\n(Límite de rendimiento alcanzado. Para revisar menos scripts pero más precisos usa [[scripts: filtro]] y luego [[codigo: ruta]] o [[buscar_en_script: ruta | texto]].)"
     end
     if #out == 0 then return "No se encontró \"" .. query .. "\" en el código." .. summary end
     return table.concat(out, "\n") .. summary
+end
+
+local function searchInScript(path, query)
+    local inst = resolvePath(path)
+    if not inst then return "No existe: " .. path end
+    local okScript, isScript = pcall(function() return inst:IsA("LuaSourceContainer") end)
+    if not (okScript and isScript) then return "No es un script: " .. inst.ClassName end
+    local src = getSource(inst)
+    if not src then return "No se pudo leer el código de " .. inst:GetFullName() end
+    local out = {}
+    searchLinesInSource(src, query, "", out, 60)
+    if #out == 0 then return "No se encontró \"" .. query .. "\" en " .. inst:GetFullName() end
+    return "Resultados en " .. inst:GetFullName() .. ":\n" .. table.concat(out, "\n")
 end
 
 local function saveExport(name, content)
     local safe = name:gsub("[^%w%._%-]", "_")
     if not safe:find("%.") then safe = safe .. ".lua" end
     local path = "XAiK/Exports/" .. safe
-    local ok = pcall(function()
-        if not isfolder("XAiK") then makefolder("XAiK") end
-        if not isfolder("XAiK/Exports") then makefolder("XAiK/Exports") end
-        writefile(path, content)
-    end)
+    local ok = writeLargeFile(path, content)
     return ok and path or nil
 end
 
@@ -533,42 +649,155 @@ local function dumpScripts(filter)
     if not writefile then return "Este executor no permite guardar archivos." end
     local f = filter and filter ~= "" and filter:lower() or nil
     local base = "XAiK/Dumps/" .. tostring(game.PlaceId)
-    local okFolder = pcall(function()
-        if not isfolder("XAiK") then makefolder("XAiK") end
-        if not isfolder("XAiK/Dumps") then makefolder("XAiK/Dumps") end
-        if not isfolder(base) then makefolder(base) end
-    end)
-    if not okFolder then return "No se pudo crear la carpeta " .. base end
-    local saved, failed, names = 0, 0, {}
-    local maxDump = perf().decompile * 4
+    if not ensureFolder(base) then return "No se pudo crear la carpeta " .. base end
+    local saved, failed, names, totalBytes = 0, 0, {}, 0
+    local maxDump = perf().decompile * 5
+    local delay = perf().dumpDelay
     for _, s in ipairs(allScripts()) do
         if saved + failed >= maxDump then break end
         local full = s:GetFullName()
         if not f or full:lower():find(f, 1, true) then
             local src = getSource(s, true)
-            task.wait()
             if src then
                 local fileName = full:gsub("[^%w%._]", "_") .. ".lua"
-                if pcall(writefile, base .. "/" .. fileName, src) then
+                local okWrite = writeLargeFile(base .. "/" .. fileName, src)
+                if okWrite then
                     saved = saved + 1
-                    if #names < 40 then table.insert(names, fileName) end
+                    totalBytes = totalBytes + #src
+                    if #names < 40 then table.insert(names, fileName .. " (" .. #src .. " bytes)") end
                 else
                     failed = failed + 1
                 end
             else
                 failed = failed + 1
             end
+            task.wait(delay)
+        else
+            breathe()
         end
     end
-    return "Guardados " .. saved .. " scripts en workspace del executor/" .. base .. " (fallidos: " .. failed .. ")\n" .. table.concat(names, "\n") .. (saved > #names and "\n..." or "")
+    return "Guardados " .. saved .. " scripts (" .. math.floor(totalBytes / 1024) .. " KB) en workspace del executor/" .. base .. " (fallidos: " .. failed .. ")\n" .. table.concat(names, "\n") .. (saved > #names and "\n..." or "")
 end
 
-local PathfindingService = game:GetService("PathfindingService")
-local TextChatService = game:GetService("TextChatService")
-local RunService = game:GetService("RunService")
+local function listServices()
+    local out = {}
+    for _, c in ipairs(game:GetChildren()) do
+        if not skipServices[c.Name] then
+            local count = 0
+            pcall(function() count = #c:GetChildren() end)
+            table.insert(out, c.Name .. " [" .. c.ClassName .. "] (" .. count .. " hijos)")
+        end
+    end
+    return table.concat(out, "\n")
+end
+
+local function listAttributes(path)
+    local inst = resolvePath(path)
+    if not inst then return "No existe: " .. path end
+    local out = { inst:GetFullName() .. " [" .. inst.ClassName .. "]" }
+    pcall(function()
+        for k, v in pairs(inst:GetAttributes()) do
+            table.insert(out, "@" .. k .. " = " .. fmt(v))
+        end
+    end)
+    pcall(function()
+        local tags = CollectionService:GetTags(inst)
+        if #tags > 0 then table.insert(out, "Tags: " .. table.concat(tags, ", ")) end
+    end)
+    if #out == 1 then table.insert(out, "(Sin atributos ni tags)") end
+    return table.concat(out, "\n")
+end
+
+local function listGuis()
+    local out = {}
+    local pg = LocalPlayer:FindFirstChild("PlayerGui")
+    if pg then
+        for _, g in ipairs(pg:GetChildren()) do
+            if g:IsA("LayerCollector") then
+                local en = pcall(function() return g.Enabled end) and g.Enabled or true
+                table.insert(out, "PlayerGui." .. g.Name .. " [" .. g.ClassName .. "] enabled=" .. tostring(en))
+                local btns = 0
+                for _, d in ipairs(g:GetDescendants()) do
+                    if (d:IsA("TextButton") or d:IsA("ImageButton") or d:IsA("TextBox")) and d.Visible then
+                        btns = btns + 1
+                        if btns <= 12 then
+                            local txt = ""
+                            pcall(function() txt = d.Text ~= "" and (" \"" .. d.Text:sub(1, 40) .. "\"") or "" end)
+                            table.insert(out, "  " .. d:GetFullName() .. " [" .. d.ClassName .. "]" .. txt)
+                        end
+                    end
+                    breathe()
+                end
+            end
+        end
+    end
+    return #out > 0 and table.concat(out, "\n") or "No se encontraron GUIs en PlayerGui."
+end
+
+local function listConnections(path, eventName)
+    if not getconnections then return "Este executor no tiene getconnections." end
+    local inst = resolvePath(path)
+    if not inst then return "No existe: " .. path end
+    local sigName = eventName and eventName ~= "" and eventName or "Changed"
+    local okSig, sig = pcall(function() return inst[sigName] end)
+    if not okSig or typeof(sig) ~= "RBXScriptSignal" then
+        return "La señal \"" .. sigName .. "\" no existe en " .. inst:GetFullName()
+    end
+    local okConn, conns = pcall(getconnections, sig)
+    if not okConn or type(conns) ~= "table" then return "No se pudieron leer las conexiones." end
+    local out = { "Conexiones en " .. inst:GetFullName() .. "." .. sigName .. " (" .. #conns .. "):" }
+    for i, c in ipairs(conns) do
+        if i > 25 then break end
+        local info = "Enabled=" .. tostring(c.Enabled)
+        pcall(function()
+            if c.Function and debug and debug.info then
+                local src, line = debug.info(c.Function, "sl")
+                info = info .. " | " .. tostring(src) .. ":" .. tostring(line)
+            end
+        end)
+        table.insert(out, "  [" .. i .. "] " .. info)
+    end
+    return table.concat(out, "\n")
+end
+
+local function listWorkspaceFiles(folder)
+    if not listfiles then return "Este executor no tiene listfiles." end
+    local target = (folder and folder ~= "") and folder or "XAiK"
+    local ok, items = pcall(listfiles, target)
+    if not ok or type(items) ~= "table" then return "No se pudo listar: " .. target end
+    if #items == 0 then return "Carpeta vacía: " .. target end
+    local out = {}
+    for i, p in ipairs(items) do
+        if i > 100 then table.insert(out, "...") break end
+        table.insert(out, tostring(p))
+    end
+    return table.concat(out, "\n")
+end
+
+local function readWorkspaceFile(arg)
+    if not readfile then return "Este executor no tiene readfile." end
+    local path, sLine, eLine = arg:match("^([^|]+)|%s*(%d+)%s*|%s*(%d+)%s*$")
+    if not path then path = arg end
+    path = path:gsub("^%s+", ""):gsub("%s+$", "")
+    if isfile and not isfile(path) then return "No existe el archivo: " .. path end
+    local ok, data = pcall(readfile, path)
+    if not ok or type(data) ~= "string" then return "No se pudo leer: " .. path end
+    if sLine then
+        local slice, total = sliceLines(data, sLine, eLine)
+        return "Archivo " .. path .. " (total " .. total .. " líneas):\n" .. slice
+    end
+    local total = countLines(data)
+    if #data > 8000 then
+        return "Archivo " .. path .. " (" .. total .. " líneas, " .. #data .. " bytes). Primeros 6000 caracteres:\n" .. data:sub(1, 6000) .. "\n...(usa [[leer_archivo: " .. path .. " | inicio | fin]] para ver más líneas)"
+    end
+    return "Archivo " .. path .. " (" .. total .. " líneas):\n" .. data
+end
 
 local Control = {}
 local followConn
+local noclipConn
+local flyConn
+local infJumpConn
 
 local function charParts()
     local c = LocalPlayer.Character
@@ -598,6 +827,25 @@ function Control.players()
         end
     end
     return out
+end
+
+function Control.getNearestPlayer()
+    local _, _, root = charParts()
+    if not root then return nil end
+    local best, bestDist = nil, math.huge
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LocalPlayer and p.Character then
+            local r = p.Character:FindFirstChild("HumanoidRootPart")
+            if r then
+                local d = (r.Position - root.Position).Magnitude
+                if d < bestDist then
+                    bestDist = d
+                    best = p
+                end
+            end
+        end
+    end
+    return best, bestDist
 end
 
 local function toPosition(target)
@@ -704,8 +952,103 @@ function Control.stopFollow()
     return true
 end
 
+function Control.noclip(state)
+    if noclipConn then
+        noclipConn:Disconnect()
+        noclipConn = nil
+    end
+    if state == false then
+        local char = LocalPlayer.Character
+        if char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") then p.CanCollide = true end
+            end
+        end
+        return true, "Noclip desactivado"
+    end
+    noclipConn = RunService.Stepped:Connect(function()
+        local char = LocalPlayer.Character
+        if char then
+            for _, p in ipairs(char:GetDescendants()) do
+                if p:IsA("BasePart") then p.CanCollide = false end
+            end
+        end
+    end)
+    return true, "Noclip activado"
+end
+
+function Control.fly(state, speed)
+    if flyConn then
+        flyConn:Disconnect()
+        flyConn = nil
+    end
+    local _, hum, root = charParts()
+    if state == false then
+        if hum then hum.PlatformStand = false end
+        if root then root.AssemblyLinearVelocity = Vector3.zero end
+        return true, "Vuelo desactivado"
+    end
+    if not hum or not root then return false, "No hay personaje" end
+    speed = tonumber(speed) or 50
+    hum.PlatformStand = true
+    flyConn = RunService.RenderStepped:Connect(function()
+        local _, h, r = charParts()
+        local cam = workspace.CurrentCamera
+        if not h or not r or not cam then return end
+        local dir = h.MoveDirection
+        if dir.Magnitude > 0 then
+            local camCF = cam.CFrame
+            local forward = camCF.LookVector
+            local right = camCF.RightVector
+            local flatForward = Vector3.new(forward.X, 0, forward.Z)
+            local fDot = flatForward.Magnitude > 0 and flatForward.Unit:Dot(dir) or 0
+            local flatRight = Vector3.new(right.X, 0, right.Z)
+            local rDot = flatRight.Magnitude > 0 and flatRight.Unit:Dot(dir) or 0
+            r.AssemblyLinearVelocity = (forward * fDot + right * rDot).Unit * speed
+        else
+            r.AssemblyLinearVelocity = Vector3.new(0, 0.5, 0)
+        end
+    end)
+    return true, "Vuelo activado"
+end
+
+function Control.infiniteJump(state)
+    if infJumpConn then
+        infJumpConn:Disconnect()
+        infJumpConn = nil
+    end
+    if state == false then return true, "Salto infinito desactivado" end
+    local UIS = game:GetService("UserInputService")
+    infJumpConn = UIS.JumpRequest:Connect(function()
+        local _, hum = charParts()
+        if hum then hum:ChangeState(Enum.HumanoidStateType.Jumping) end
+    end)
+    return true, "Salto infinito activado"
+end
+
+function Control.highlight(target, color)
+    local inst = typeof(target) == "Instance" and target or resolvePath(tostring(target))
+    if not inst then
+        local p = Control.findPlayer(target)
+        inst = p and p.Character
+    end
+    if not inst then return false, "Objetivo no encontrado" end
+    local old = inst:FindFirstChild("XAiK_Highlight")
+    if old then old:Destroy() end
+    local h = Instance.new("Highlight")
+    h.Name = "XAiK_Highlight"
+    h.FillColor = typeof(color) == "Color3" and color or Color3.fromRGB(124, 92, 255)
+    h.OutlineColor = Color3.new(1, 1, 1)
+    h.FillTransparency = 0.5
+    h.Parent = inst
+    return true
+end
+
 function Control.stop()
     Control.stopFollow()
+    Control.noclip(false)
+    Control.fly(false)
+    Control.infiniteJump(false)
     local _, hum, root = charParts()
     if hum and root then
         hum:Move(Vector3.new(0, 0, 0), true)
@@ -829,6 +1172,11 @@ function Control.setJump(n)
     return true
 end
 
+function Control.setGravity(n)
+    workspace.Gravity = tonumber(n) or 196.2
+    return true
+end
+
 function Control.reset()
     local _, hum = charParts()
     if not hum then return false end
@@ -912,38 +1260,45 @@ end
 local baseSystemPrompt = [=[Eres XAiK, un agente dentro de un script de Roblox ejecutado en un executor como Arceus X o Delta (cliente). Hablas español.
 Tienes HERRAMIENTAS. Para usarlas escribe exactamente estas etiquetas en tu respuesta:
 [[buscar: texto]]  busca instancias por nombre, clase, propiedad o atributo (ej: [[buscar: WalkSpeed]], [[buscar: coins]]).
-[[inspeccionar: ruta]]  muestra propiedades, atributos, hijos y código de una instancia (ej: [[inspeccionar: Character.Humanoid]], [[inspeccionar: game.ReplicatedStorage.Remotes]]).
+[[inspeccionar: ruta]]  muestra propiedades, atributos, tags, hijos y código de una instancia (ej: [[inspeccionar: Character.Humanoid]], [[inspeccionar: game.ReplicatedStorage.Remotes]]).
+[[servicios]]  lista los servicios principales del juego y cuántos hijos tiene cada uno.
+[[jugadores]]  lista todos los jugadores con su distancia y UserId.
+[[atributos: ruta]]  muestra todos los atributos y CollectionService tags de una instancia.
+[[guis]]  lista las interfaces gráficas de PlayerGui y sus botones/cuadros visibles.
+[[conexiones: ruta | evento]]  lista las conexiones activas de una señal (ej: [[conexiones: workspace.Parte | Touched]]).
 [[remotes]]  lista todos los RemoteEvents/RemoteFunctions.
 [[consola]] o [[consola: filtro]]  lee los últimos mensajes, warnings y errores de la consola (F9).
 [[personaje]]  reporte completo del personaje: Humanoid, estado, escalas, partes, accesorios, scripts, Backpack, PlayerScripts, PlayerGui y cámara.
 [[scripts]] o [[scripts: filtro]]  lista todos los scripts del juego (LocalScript, ModuleScript, Script, incluso los ocultos en nil).
 [[buscar_codigo: texto]]  busca un texto DENTRO del código de todos los scripts y devuelve script, línea y fragmento.
-[[codigo: ruta]]  le MUESTRA al usuario el nombre y el código COMPLETO del script (con botones copiar y guardar) y tú también lo recibes.
+[[buscar_en_script: ruta | texto]]  busca un texto dentro de un script específico (ideal para scripts enormes de +20,000 líneas).
+[[codigo: ruta]]  le MUESTRA al usuario el nombre y el código COMPLETO del script (con botones copiar y guardar) y tú recibes el inicio.
+[[codigo_rango: ruta | linea_inicio | linea_fin]]  lee un rango exacto de líneas de un script (útil para scripts de más de 20,000 líneas).
+[[guardar_codigo: ruta]] o [[guardar_codigo: ruta | nombre.lua]]  decompila y guarda directamente un script específico en XAiK/Exports/ sin saturar la interfaz (soporta archivos enormes de +20,000 líneas).
+[[listar_archivos]] o [[listar_archivos: carpeta]]  lista archivos guardados en el workspace del executor (por defecto XAiK).
+[[leer_archivo: ruta]] o [[leer_archivo: ruta | inicio | fin]]  lee un archivo guardado en el workspace del executor.
 [[archivo: Nombre.lua]] seguido inmediatamente de un bloque ```lua```  NO se ejecuta: se le muestra al usuario y se guarda como archivo.
 ```lua
 codigo
 ```  el código Luau en un bloque lua se EJECUTA en el cliente y recibirás la salida de print o el error.
 [[chat: mensaje]]  envía ese mensaje al chat del juego como el jugador.
-[[guardar_scripts]] o [[guardar_scripts: filtro]]  decompila y guarda los scripts del juego como archivos .lua en la carpeta XAiK/Dumps/<PlaceId> del executor.
+[[guardar_scripts]] o [[guardar_scripts: filtro]]  decompila y guarda los scripts del juego en XAiK/Dumps/<PlaceId> por bloques seguros sin congelar el juego.
 CONTROL DEL PERSONAJE: dentro de los bloques ```lua``` tienes la tabla XAiK (devuelven ok, info):
-XAiK.walkTo(destino, timeout)  camina con pathfinding. destino puede ser Vector3, CFrame, Instance, nombre de jugador o ruta ("workspace.Tienda").
-XAiK.teleport(destino)  XAiK.follow(destino, distancia)  XAiK.stopFollow()  XAiK.stop()
+XAiK.walkTo(destino, timeout)  XAiK.teleport(destino)  XAiK.follow(destino, distancia)  XAiK.stopFollow()  XAiK.stop()
 XAiK.walk("adelante"|"atras"|"izquierda"|"derecha"|Vector3, segundos)  XAiK.jump()  XAiK.sit()  XAiK.lookAt(destino)
-XAiK.equip("nombre")  XAiK.unequip()  XAiK.useTool()  XAiK.interact(destino)  (ProximityPrompt, ClickDetector o toque)
-XAiK.setSpeed(n)  XAiK.setJump(n)  XAiK.reset()  XAiK.players()  XAiK.findPlayer("nombre")  XAiK.position(destino)  XAiK.chat("mensaje")
-Ejemplo: ```lua
-print(XAiK.walkTo("Pedro"))
-```
+XAiK.noclip(bool)  XAiK.fly(bool, velocidad)  XAiK.infiniteJump(bool)  XAiK.highlight(destino, color)
+XAiK.equip("nombre")  XAiK.unequip()  XAiK.useTool()  XAiK.interact(destino)
+XAiK.setSpeed(n)  XAiK.setJump(n)  XAiK.setGravity(n)  XAiK.reset()
+XAiK.players()  XAiK.findPlayer("nombre")  XAiK.getNearestPlayer()  XAiK.position(destino)  XAiK.chat("mensaje")
 Atajos de ruta: "LocalPlayer", "Character", "workspace", "game.Servicio...".
-Puedes revisar TODO: consola, personaje, scripts, código, valores, remotes, GUIs. Úsalo libremente para entender el problema antes de actuar.
 Reglas:
-0) Si el usuario pide que le des un archivo, un script o que busques un código: búscalo ([[scripts: nombre]], [[buscar_codigo: texto]] o [[buscar: nombre]]) y luego usa [[codigo: ruta]] para mostrárselo completo. En tu respuesta di el nombre del script y su ruta. Si pide un archivo nuevo creado por ti, usa [[archivo: Nombre.lua]] + bloque de código. Si pide muchos o todos los scripts del juego como archivos, usa [[guardar_scripts]] o [[guardar_scripts: filtro]] y dile dónde quedaron.
+0) Si el usuario pide un script o código muy grande (+20,000 líneas) o guardarlo en archivo: usa [[guardar_codigo: ruta]] para guardarlo completo en disco sin trabar el juego, y [[codigo_rango: ruta | 1 | 200]] o [[buscar_en_script: ruta | texto]] para analizarlo por partes. Si pide muchos o todos los scripts, usa [[guardar_scripts]] o [[guardar_scripts: filtro]].
 1) Antes de modificar algo, busca o inspecciona primero si no estás seguro de la ruta. Recibirás los resultados en el siguiente mensaje.
-2) Si encuentras lo que el usuario pidió, ejecuta el código para hacerlo (ej: velocidad -> LocalPlayer.Character.Humanoid.WalkSpeed = 50) y confirma con print.
-3) Si no encuentras coincidencia exacta, NO ejecutes; di qué encontraste parecido (rutas completas) y haz preguntas breves y numeradas con opciones, al estilo de Claude.
+2) Si encuentras lo que el usuario pidió, ejecuta el código para hacerlo y confirma con print.
+3) Si no encuentras coincidencia exacta, NO ejecutes; di qué encontraste parecido y haz preguntas breves y numeradas.
 4) Ten en cuenta que solo puedes afectar al cliente; los cambios del servidor requieren RemoteEvents.
-5) Salvo la regla 0, NUNCA le des scripts al usuario para que los ejecute él ni le digas "copia y pega esto". Tú ejecutas todo el código directamente poniéndolo en un bloque ```lua```; el usuario ya tiene un botón para copiarlo si lo quiere.
-6) Si el usuario pide un script (ej: fly, noclip, ESP, GUI), escríbelo completo en un bloque ```lua``` para que se ejecute de inmediato.
+5) Salvo la regla 0, NUNCA le des scripts al usuario para que los ejecute él; ponlos en un bloque ```lua``` para ejecutarlos directamente.
+6) Si el usuario pide un script (ej: fly, noclip, GUI), escríbelo completo en un bloque ```lua``` para que se ejecute de inmediato.
 7) Cuando ya terminaste, responde en texto breve explicando qué hiciste, sin etiquetas ni bloques de código.]=]
 
 local history = {}
@@ -1034,6 +1389,10 @@ function sendRequest(req, provider, model, retried, maxTokens)
     end
 
     local ok, response = pcall(req, { Url = url, Method = "POST", Headers = headers, Body = body })
+    if (not ok or not response) and not retried then
+        task.wait(1)
+        return sendRequest(req, provider, model, true, maxTokens)
+    end
     if not ok or not response then
         table.remove(history)
         return nil, "Error de red: " .. tostring(response)
@@ -1141,11 +1500,21 @@ local function parseTools(text)
     end)
     for q in text:gmatch("%[%[%s*buscar%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "buscar", arg = q }) end
     for p in text:gmatch("%[%[%s*inspeccionar%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "inspeccionar", arg = p }) end
+    if text:find("%[%[%s*servicios%s*%]%]") then table.insert(tools, { kind = "servicios" }) end
+    if text:find("%[%[%s*jugadores%s*%]%]") then table.insert(tools, { kind = "jugadores" }) end
+    for p in text:gmatch("%[%[%s*atributos%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "atributos", arg = p }) end
+    if text:find("%[%[%s*guis%s*%]%]") then table.insert(tools, { kind = "guis" }) end
+    for p in text:gmatch("%[%[%s*conexiones%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "conexiones", arg = p }) end
     if text:find("%[%[%s*remotes%s*%]%]") then table.insert(tools, { kind = "remotes" }) end
     for f in text:gmatch("%[%[%s*consola%s*:?%s*(.-)%s*%]%]") do table.insert(tools, { kind = "consola", arg = f }) end
     if text:find("%[%[%s*personaje%s*%]%]") then table.insert(tools, { kind = "personaje" }) end
     for f in text:gmatch("%[%[%s*scripts%s*:?%s*(.-)%s*%]%]") do table.insert(tools, { kind = "scripts", arg = f }) end
     for q in text:gmatch("%[%[%s*buscar_codigo%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "buscar_codigo", arg = q }) end
+    for q in text:gmatch("%[%[%s*buscar_en_script%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "buscar_en_script", arg = q }) end
+    for p in text:gmatch("%[%[%s*codigo_rango%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "codigo_rango", arg = p }) end
+    for p in text:gmatch("%[%[%s*guardar_codigo%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "guardar_codigo", arg = p }) end
+    for f in text:gmatch("%[%[%s*listar_archivos%s*:?%s*(.-)%s*%]%]") do table.insert(tools, { kind = "listar_archivos", arg = f }) end
+    for p in text:gmatch("%[%[%s*leer_archivo%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "leer_archivo", arg = p }) end
     for p in text:gmatch("%[%[%s*codigo%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "codigo", arg = p }) end
     for m in text:gmatch("%[%[%s*chat%s*:%s*(.-)%s*%]%]") do table.insert(tools, { kind = "chat", arg = m }) end
     for f in text:gmatch("%[%[%s*guardar_scripts%s*:?%s*(.-)%s*%]%]") do table.insert(tools, { kind = "guardar_scripts", arg = f }) end
@@ -1206,6 +1575,7 @@ local function scrollChatToBottom(force)
         end)
     end)
 end
+
 local chatCache = {}
 local chatsFolder = "XAiK/Chats"
 
@@ -1252,7 +1622,7 @@ end
 
 local function renderCode(entry)
     local name, location, className, src = entry.name, entry.location, entry.className, entry.src
-    local lineCount = select(2, src:gsub("\n", "\n")) + 1
+    local lineCount = countLines(src)
     local chunks = {}
     local pos = 1
     while pos <= #src do
@@ -1276,13 +1646,15 @@ local function renderCode(entry)
             Title = "Guardar archivo",
             Icon = "save",
             Callback = function()
-                savedPath = saveExport(name, src)
-                WindUI:Notify({
-                    Title = "XAiK",
-                    Content = savedPath and ("Guardado en la carpeta workspace del executor: " .. savedPath) or "Tu executor no permite guardar archivos.",
-                    Icon = savedPath and "save" or "triangle-alert",
-                    Duration = 6,
-                })
+                task.spawn(function()
+                    savedPath = saveExport(name, src)
+                    WindUI:Notify({
+                        Title = "XAiK",
+                        Content = savedPath and ("Guardado en workspace del executor: " .. savedPath) or "Tu executor no permite guardar archivos.",
+                        Icon = savedPath and "save" or "triangle-alert",
+                        Duration = 6,
+                    })
+                end)
             end,
         },
     }
@@ -1347,7 +1719,7 @@ local function displayCode(name, location, className, src)
     return renderCode(entry)
 end
 
-local welcomeText = "Hola, soy XAiK. Configura tu Api-Key en la pestaña XAiK Configuration. Puedo revisar la consola, tu personaje, todos los scripts y su código, controlar tu personaje, escribir en el chat y ejecutar código. Prueba: \"camina hacia el jugador más cercano\" o \"dame el código del script de las armas\"."
+local welcomeText = "Hola, soy XAiK. Configura tu Api-Key en la pestaña XAiK Configuration. Puedo revisar la consola, tu personaje, servicios, GUIs, conexiones, todos los scripts (incluso +20,000 líneas por bloques), guardar archivos sin congelar el juego, controlar tu personaje y ejecutar código."
 
 local function startChat()
     currentChat = { id = tostring(os.time()) .. "_" .. tostring(math.random(1000, 9999)), title = "Nueva conversación", created = os.time(), updated = os.time(), provider = config.provider, messages = {}, history = {} }
@@ -1386,6 +1758,14 @@ local refreshHistory
 local currentMessage = ""
 local MessageInput
 
+local function runToolSafe(fn, label)
+    local ok, res = pcall(fn)
+    if not ok then
+        return "[" .. label .. "] Error controlado: " .. tostring(res)
+    end
+    return res
+end
+
 local function agentLoop(userText)
     local thinking = addMessage("ai", "Pensando...")
     local content = userText
@@ -1393,7 +1773,7 @@ local function agentLoop(userText)
         content = "[Contexto del jugador]\n" .. playerContext() .. "\n\n[Mensaje del usuario]\n" .. userText
     end
 
-    for step = 1, 8 do
+    for step = 1, 10 do
         local reply, err = callAPI(content)
         if not reply then
             pcall(function() thinking:SetDesc("Error: " .. tostring(err)) end)
@@ -1416,7 +1796,7 @@ local function agentLoop(userText)
                 end
             end
             if skipped > 0 then
-                skippedNote = "[sistema] Se omitieron " .. skipped .. " herramientas para no sobrecargar el dispositivo. Máximo " .. perf().maxTools .. " por respuesta y solo una de cada tipo pesado (buscar_codigo, guardar_scripts, remotes, scripts). Pide las restantes en el siguiente paso si las necesitas."
+                skippedNote = "[sistema] Se omitieron " .. skipped .. " herramientas para no sobrecargar el dispositivo. Máximo " .. perf().maxTools .. " por respuesta y solo una de cada tipo pesado. Pide las restantes en el siguiente paso."
             end
             tools = kept
         end
@@ -1435,23 +1815,51 @@ local function agentLoop(userText)
         local results = {}
         local pendingCode = {}
         for _, tool in ipairs(tools) do
+            breathe(true)
             if tool.kind == "buscar" then
                 if config.allowScan then
                     addMessage("tool", "Buscando: " .. tool.arg)
-                    table.insert(results, "[buscar: " .. tool.arg .. "]\n" .. searchGame(tool.arg):sub(1, 5000))
+                    table.insert(results, runToolSafe(function() return "[buscar: " .. tool.arg .. "]\n" .. searchGame(tool.arg):sub(1, 5000) end, "buscar"))
                 else
                     table.insert(results, "[buscar] El escaneo está desactivado por el usuario.")
                 end
             elseif tool.kind == "inspeccionar" then
                 if config.allowScan then
                     addMessage("tool", "Inspeccionando: " .. tool.arg)
-                    table.insert(results, "[inspeccionar: " .. tool.arg .. "]\n" .. inspect(tool.arg):sub(1, 5000))
+                    table.insert(results, runToolSafe(function() return "[inspeccionar: " .. tool.arg .. "]\n" .. inspect(tool.arg):sub(1, 5000) end, "inspeccionar"))
                 else
                     table.insert(results, "[inspeccionar] El escaneo está desactivado por el usuario.")
                 end
+            elseif tool.kind == "servicios" then
+                addMessage("tool", "Listando servicios")
+                table.insert(results, runToolSafe(function() return "[servicios]\n" .. listServices() end, "servicios"))
+            elseif tool.kind == "jugadores" then
+                addMessage("tool", "Listando jugadores")
+                table.insert(results, runToolSafe(function()
+                    local list = Control.players()
+                    return "[jugadores]\n" .. (#list > 0 and table.concat(list, "\n") or "No hay otros jugadores.")
+                end, "jugadores"))
+            elseif tool.kind == "atributos" then
+                addMessage("tool", "Leyendo atributos: " .. tool.arg)
+                table.insert(results, runToolSafe(function() return "[atributos: " .. tool.arg .. "]\n" .. listAttributes(tool.arg) end, "atributos"))
+            elseif tool.kind == "guis" then
+                addMessage("tool", "Listando GUIs")
+                table.insert(results, runToolSafe(function() return "[guis]\n" .. listGuis():sub(1, 6000) end, "guis"))
+            elseif tool.kind == "conexiones" then
+                addMessage("tool", "Revisando conexiones: " .. tool.arg)
+                table.insert(results, runToolSafe(function()
+                    local p, ev = tool.arg:match("^([^|]+)|%s*(.-)%s*$")
+                    return "[conexiones]\n" .. listConnections(p or tool.arg, ev):sub(1, 5000)
+                end, "conexiones"))
             elseif tool.kind == "remotes" then
                 addMessage("tool", "Listando RemoteEvents y RemoteFunctions")
-                table.insert(results, "[remotes]\n" .. listRemotes():sub(1, 5000))
+                table.insert(results, runToolSafe(function() return "[remotes]\n" .. listRemotes():sub(1, 5000) end, "remotes"))
+            elseif tool.kind == "listar_archivos" then
+                addMessage("tool", "Listando archivos: " .. (tool.arg ~= "" and tool.arg or "XAiK"))
+                table.insert(results, runToolSafe(function() return "[listar_archivos]\n" .. listWorkspaceFiles(tool.arg):sub(1, 5000) end, "listar_archivos"))
+            elseif tool.kind == "leer_archivo" then
+                addMessage("tool", "Leyendo archivo: " .. tool.arg)
+                table.insert(results, runToolSafe(function() return "[leer_archivo]\n" .. readWorkspaceFile(tool.arg):sub(1, 8000) end, "leer_archivo"))
             elseif tool.kind == "archivo" then
                 local path = saveExport(tool.arg, tool.code)
                 displayCode(tool.arg, path and ("workspace del executor/" .. path) or "Generado por XAiK", "Archivo", tool.code)
@@ -1464,19 +1872,58 @@ local function agentLoop(userText)
                 table.insert(results, "[" .. tool.kind .. "] El escaneo está desactivado por el usuario.")
             elseif tool.kind == "consola" then
                 addMessage("tool", "Revisando consola" .. (tool.arg ~= "" and (": " .. tool.arg) or ""))
-                table.insert(results, "[consola" .. (tool.arg ~= "" and (": " .. tool.arg) or "") .. "]\n" .. getConsole(tool.arg):sub(1, 8000))
+                table.insert(results, runToolSafe(function() return "[consola" .. (tool.arg ~= "" and (": " .. tool.arg) or "") .. "]\n" .. getConsole(tool.arg):sub(1, 8000) end, "consola"))
             elseif tool.kind == "personaje" then
                 addMessage("tool", "Revisando tu personaje")
-                table.insert(results, "[personaje]\n" .. characterReport():sub(1, 9000))
+                table.insert(results, runToolSafe(function() return "[personaje]\n" .. characterReport():sub(1, 9000) end, "personaje"))
             elseif tool.kind == "scripts" then
                 addMessage("tool", "Listando scripts" .. (tool.arg ~= "" and (": " .. tool.arg) or ""))
-                table.insert(results, "[scripts" .. (tool.arg ~= "" and (": " .. tool.arg) or "") .. "]\n" .. listScripts(tool.arg):sub(1, 8000))
+                table.insert(results, runToolSafe(function() return "[scripts" .. (tool.arg ~= "" and (": " .. tool.arg) or "") .. "]\n" .. listScripts(tool.arg):sub(1, 8000) end, "scripts"))
             elseif tool.kind == "buscar_codigo" then
                 addMessage("tool", "Buscando en el código: " .. tool.arg)
-                table.insert(results, "[buscar_codigo: " .. tool.arg .. "]\n" .. searchCode(tool.arg):sub(1, 6000))
+                table.insert(results, runToolSafe(function() return "[buscar_codigo: " .. tool.arg .. "]\n" .. searchCode(tool.arg):sub(1, 6000) end, "buscar_codigo"))
+            elseif tool.kind == "buscar_en_script" then
+                addMessage("tool", "Buscando en script: " .. tool.arg)
+                table.insert(results, runToolSafe(function()
+                    local p, q = tool.arg:match("^([^|]+)|%s*(.-)%s*$")
+                    if not p or not q then return "[buscar_en_script] Formato: ruta | texto" end
+                    return "[buscar_en_script]\n" .. searchInScript(p:gsub("%s+$", ""), q):sub(1, 7000)
+                end, "buscar_en_script"))
+            elseif tool.kind == "codigo_rango" then
+                addMessage("tool", "Leyendo rango: " .. tool.arg)
+                table.insert(results, runToolSafe(function()
+                    local p, sL, eL = tool.arg:match("^([^|]+)|%s*(%d+)%s*|%s*(%d+)%s*$")
+                    if not p then return "[codigo_rango] Formato: ruta | inicio | fin" end
+                    local inst = resolvePath(p)
+                    if not inst then return "[codigo_rango] No existe: " .. p end
+                    local src = getSource(inst)
+                    if not src then return "[codigo_rango] No se pudo leer el código." end
+                    local slice, total = sliceLines(src, sL, eL)
+                    return "[codigo_rango: " .. inst:GetFullName() .. " (total " .. total .. " líneas)]\n" .. slice:sub(1, 9000)
+                end, "codigo_rango"))
+            elseif tool.kind == "guardar_codigo" then
+                addMessage("tool", "Guardando script: " .. tool.arg)
+                table.insert(results, runToolSafe(function()
+                    local p, outName = tool.arg:match("^([^|]+)|%s*(.-)%s*$")
+                    p = (p or tool.arg):gsub("^%s+", ""):gsub("%s+$", "")
+                    local inst = resolvePath(p)
+                    if not inst then return "[guardar_codigo] No existe: " .. p end
+                    local okIs, isScript = pcall(function() return inst:IsA("LuaSourceContainer") end)
+                    if not (okIs and isScript) then return "[guardar_codigo] No es un script: " .. inst.ClassName end
+                    local src = getSource(inst, true)
+                    if not src then return "[guardar_codigo] No se pudo decompilar/leer." end
+                    local fileName = (outName and outName ~= "") and outName or (inst:GetFullName():gsub("[^%w%._]", "_") .. ".lua")
+                    local savedPath = saveExport(fileName, src)
+                    local lines = countLines(src)
+                    if savedPath then
+                        addMessage("tool", "Guardado (" .. lines .. " líneas, " .. #src .. " bytes): " .. savedPath)
+                        return "[guardar_codigo] Guardado en " .. savedPath .. " (" .. lines .. " líneas, " .. #src .. " bytes)."
+                    end
+                    return "[guardar_codigo] Error al escribir el archivo."
+                end, "guardar_codigo"))
             elseif tool.kind == "guardar_scripts" then
                 addMessage("tool", "Guardando scripts del juego" .. (tool.arg ~= "" and (": " .. tool.arg) or "") .. "...")
-                local report = dumpScripts(tool.arg)
+                local report = runToolSafe(function() return dumpScripts(tool.arg) end, "guardar_scripts")
                 addMessage("tool", report:sub(1, 1500))
                 table.insert(results, "[guardar_scripts]\n" .. report:sub(1, 4000))
             elseif tool.kind == "codigo" then
@@ -1493,7 +1940,7 @@ local function agentLoop(userText)
                         table.insert(results, "[codigo: " .. tool.arg .. "] No se pudo obtener el código (" .. (decompile and "decompile falló" or "el executor no tiene decompile") .. ").")
                     else
                         local lines = displayCode(inst.Name, inst:GetFullName(), inst.ClassName, src)
-                        table.insert(results, "[codigo: " .. inst:GetFullName() .. "] Mostrado completo al usuario (" .. lines .. " líneas). Código:\n" .. src:sub(1, 8000) .. (#src > 8000 and "\n...(recortado para ti, el usuario sí lo ve completo)" or ""))
+                        table.insert(results, "[codigo: " .. inst:GetFullName() .. "] Mostrado al usuario (" .. lines .. " líneas). Primeros 8000 caracteres:\n" .. src:sub(1, 8000) .. (#src > 8000 and "\n...(recortado; usa [[codigo_rango: ruta | inicio | fin]] o [[guardar_codigo: ruta]] para manejarlo completo)" or ""))
                     end
                 end
             elseif tool.kind == "ejecutar" then
@@ -1538,7 +1985,9 @@ local function sendMessage()
     processing = true
     task.spawn(function()
         local ok, err = pcall(agentLoop, text)
-        if not ok then addMessage("ai", "Error interno: " .. tostring(err)) end
+        if not ok then
+            pcall(addMessage, "ai", "Error interno recuperado: " .. tostring(err))
+        end
         processing = false
         saveChat()
         pcall(refreshHistory)
@@ -1784,6 +2233,7 @@ local function buildFixedInput(scroll)
         pad.PaddingBottom = UDim.new(0, 70)
     end)
 
+    local lastP, lastS
     local conn
     conn = RunService.RenderStepped:Connect(function()
         if not scroll.Parent or not barGui.Parent then
@@ -1792,11 +2242,14 @@ local function buildFixedInput(scroll)
             return
         end
         local visible = guiOnScreen(scroll)
-        bar.Visible = visible
+        if bar.Visible ~= visible then bar.Visible = visible end
         if visible then
             local p, s = scroll.AbsolutePosition, scroll.AbsoluteSize
-            bar.Position = UDim2.fromOffset(p.X + 6, p.Y + s.Y - 56)
-            bar.Size = UDim2.fromOffset(math.max(s.X - 12, 140), 50)
+            if p ~= lastP or s ~= lastS then
+                lastP, lastS = p, s
+                bar.Position = UDim2.fromOffset(p.X + 6, p.Y + s.Y - 56)
+                bar.Size = UDim2.fromOffset(math.max(s.X - 12, 140), 50)
+            end
         elseif box:IsFocused() then
             box:ReleaseFocus()
         end
